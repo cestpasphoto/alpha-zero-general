@@ -58,7 +58,6 @@ def resolve_game(args, paths):
 		                                                              'old-format files must be converted)')
 		                 + ': give it explicitly, e.g. pit.py splendor a.pt b.pt')
 	args.game = next(iter(found))
-	print(f'game: {args.game} (read from the checkpoint)')
 
 
 def _per_side(args, player_id, letter, fallback):
@@ -70,17 +69,29 @@ def _any_per_side(args):
 	return any(getattr(args, f'{l}{i}', None) is not None for l in _SIDE_KEYS for i in (1, 2))
 
 
-def _universes_note(u):
-	# u=0 and u=1 both explore a SINGLE fixed chance stream; u>=2 cycles several
-	# (8 seeds exist). For hidden-information games, each seed also fixes one
-	# invented world.
-	if u is None:
-		return ''
-	if u <= 0:
-		return ' (u=0: ONE fixed dice stream, seed -1 -- not real randomness)'
-	if u == 1:
-		return ' (u=1: ONE fixed dice stream, seed 31416 -- the whole tree plans against a single realisation)'
-	return f' (u={u}: {min(u, 8)} dice realisations cycled across simulations)'
+_SHORT = {'numMCTSSims': 'm', 'cpuct': 'c', 'fpu': 'f', 'universes': 'u'}   # fpu_root (0) is not shown
+
+
+def _short_path(p):
+	d = os.path.basename(os.path.dirname(p))
+	return f'{d}/{os.path.basename(p)}' if d else p
+
+
+def _knob(k, v):
+	"""'c0.8', 'm800', 'u1'."""
+	return f'{_SHORT[k]}{v:g}' if isinstance(v, float) else f'{_SHORT[k]}{v}'
+
+
+def _profile_text(m1, m2):
+	"""'m800 f0.1 u1 · P1: c0.8 · P2: c1.25': common search keys, then per-side differences. The keys --strict
+	pins on both sides (PCR, forced playouts, ...) are not shown."""
+	common = [_knob(k, m1[k]) for k in _SHORT if m1.get(k) == m2.get(k)]
+	diff1 = [_knob(k, m1[k]) for k in _SHORT if m1.get(k) != m2.get(k)]
+	diff2 = [_knob(k, m2[k]) for k in _SHORT if m1.get(k) != m2.get(k)]
+	text = ' '.join(common)
+	if diff1:
+		text += f' · P1: {" ".join(diff1)} · P2: {" ".join(diff2)}'
+	return text
 
 
 def _mcts_player_factory(net, mcts_args, temp_for_game):
@@ -223,7 +234,10 @@ def _report_decision(result, args, p1_name, p2_name, diffs=None):
 	# Sample variance of per-game outcomes in {1, 0.5, 0}, draws counted as 1/2
 	var = (oneWon * (1 - s) ** 2 + draws * (0.5 - s) ** 2 + twoWon * (0 - s) ** 2) / n
 	se = math.sqrt(var / n) if var > 0 else 0.0
-	z = (s - 0.5) / se if se > 0 else 0.0
+	if se > 0:
+		z = (s - 0.5) / se
+	else:   # every game won (or lost, or drawn): no variance
+		z = math.inf if s > 0.5 else (-math.inf if s < 0.5 else 0.0)
 
 	def to_elo(x):
 		x = min(max(x, 1e-6), 1 - 1e-6)
@@ -232,38 +246,26 @@ def _report_decision(result, args, p1_name, p2_name, diffs=None):
 	elo = to_elo(s)
 	lo, hi = (to_elo(s - 1.96 * se), to_elo(s + 1.96 * se)) if se > 0 else (float('-nan'), float('nan'))
 
-	print()
+	# one-sided, alpha=5%; 'not detectable' is not 'no effect': the true gap lies within the CI
+	verdict = 'P1 > P2' if z >= 1.645 else ('P2 > P1' if z <= -1.645 else 'not detectable')
+	size = f' · n={n} below the decision size (400 games, +-34 Elo)' if n < 400 else ''
 	print('=' * 72)
-	print(f'RESULT  {os.path.basename(os.path.dirname(p1_name))}/{os.path.basename(p1_name)}'
-	      f'  vs  {os.path.basename(os.path.dirname(p2_name))}/{os.path.basename(p2_name)}')
-	print(f'  {oneWon}-{twoWon} ({draws} draws)   n={n}   score={s:.3f}   z={z:+.2f}')
-	print(f'  Elo estimate: {elo:+.0f}   CI95 [{lo:+.0f} ; {hi:+.0f}]')
-	if diffs:
+	if diffs:   # asymmetric pit: recall the knobs that differ, e.g. 'RESULT  run/final.pt · c0.8  vs  c1.25'
+		k1 = ' '.join(_knob(k, v1) for k, (v1, v2) in diffs.items() if k in _SHORT)
+		k2 = ' '.join(_knob(k, v2) for k, (v1, v2) in diffs.items() if k in _SHORT)
 		same_net = os.path.realpath(p1_name) == os.path.realpath(p2_name)
-		keys = ', '.join(f'{k} {v1} vs {v2}' for k, (v1, v2) in sorted(diffs.items()))
-		print(f'  [ASYMMETRIC] the two sides differ by: {keys}')
-		if same_net:
-			print(f'               same checkpoint on both sides: this isolates the search knob.')
-		else:
-			print(f'               [!] DIFFERENT checkpoints AND different profiles: two factors at once, '
-			      f'not attributable.')
-	if z >= 1.645:
-		print(f'  VERDICT: P1 > P2 (one-sided, alpha=5%)')
-	elif z <= -1.645:
-		print(f'  VERDICT: P2 > P1 (one-sided, alpha=5%)')
+		print(f'RESULT  {_short_path(p1_name)} · {k1}  vs  ' + (k2 if same_net else f'{_short_path(p2_name)} · {k2}'))
 	else:
-		print(f'  VERDICT: gap NOT DETECTABLE at the sprint resolution (50 Elo).')
-		print(f'           This is not "no effect": the true gap lies within the CI above.')
-	if n < 400:
-		print(f'  [!] n={n} < 400: below the declared decision size (+-34 Elo). '
-		      f'Screening only, do not decide on this alone.')
+		print(f'RESULT  {_short_path(p1_name)}  vs  {_short_path(p2_name)}')
+	print(f'  {oneWon}-{twoWon} ({draws} draws)   n={n}   score={s:.3f}   z={z:+.2f}')
+	print(f'  Elo {elo:+.0f} [{lo:+.0f} ; {hi:+.0f}] · {verdict}{size}')
+	if diffs and os.path.realpath(p1_name) != os.path.realpath(p2_name):
+		print('  [!] DIFFERENT checkpoints AND different profiles: two factors at once, not attributable.')
 	print('=' * 72)
 
 
 def play(args):
 	players = [_resolve_player_path(p) for p in args.players]
-
-	print(players[0], 'vs', players[1])
 	# create_player also returns the resolved MCTS args (None for baselines)
 	_loaded.clear()
 	(player1, m1), (player2, m2) = create_player(players[0], args, 0), create_player(players[1], args, 1)
@@ -284,32 +286,27 @@ def play(args):
 		openings = (n_plies, _opening_sampler(_loaded[0][0]), _opening_sampler(_loaded[1][0]))
 		print(f'OPENINGS: {n_plies} plies (temperature[3] // 2 of P2) drawn from the raw policy of P1 and P2 in '
 		      f'turn, each opening played twice with the seats swapped')
-	if m1 is not None and m2 is not None and m1.numMCTSSims != m2.numMCTSSims:
-		print(f"[EVAL WARNING] sim-count mismatch: P1={m1.numMCTSSims} vs P2={m2.numMCTSSims}. "
-		      f"This pit measures search budget, not network strength. Pin -m for both.")
+	strict = getattr(args, 'strict', False)
 	diffs = {}
 	if m1 is not None and m2 is not None:
 		diffs = {k: (m1[k], m2[k]) for k in m1 if k in m2 and m1[k] != m2[k]}
-	if getattr(args, 'strict', False) and m1 is not None and m2 is not None:
-		# log the profile of BOTH players at the top of the report
-		print(f'EVAL PROFILE p1: {dict(m1)}{_universes_note(m1.get("universes"))}')
-		print(f'EVAL PROFILE p2: {dict(m2)}{_universes_note(m2.get("universes"))}')
+	header = f'{_short_path(players[0])} vs {_short_path(players[1])}'
+	if strict and m1 is not None and m2 is not None:
 		if diffs and not getattr(args, 'asymmetric', False):
 			raise SystemExit('[FATAL] EVAL profiles differ between players - comparison is not decisional.\n'
 			                 f'        differing keys: {diffs}\n'
 			                 '        If the difference IS the experiment (search budget, universes...),\n'
 			                 '        re-run with --asymmetric to declare it explicitly.')
+		header += ' · strict'
 		if diffs:
-			print()
-			print('*' * 72)
-			print('ASYMMETRIC PIT - this measures the SEARCH PROFILE, not network strength.')
-			for k, (v1, v2) in sorted(diffs.items()):
-				print(f'   {k}: p1={v1}   p2={v2}')
-			print('Both sides must still be the SAME checkpoint for a clean search experiment.')
-			print('*' * 72)
-		thr = 0.5 + 1.645 * 0.5 / (args.num_games ** 0.5)
-		print(f'Decision rule (one-sided, draws=1/2): superiority iff score >= {thr:.3f} '
-		      f'({thr * args.num_games:.0f}/{args.num_games}), z >= 1.645')
+			same_net = os.path.realpath(players[0]) == os.path.realpath(players[1])
+			header += ' · ASYMMETRIC' + (' (same checkpoint)' if same_net else ' (DIFFERENT checkpoints!)')
+	print(header)
+	if strict and m1 is not None and m2 is not None:
+		print(f'EVAL {_profile_text(m1, m2)}')
+	elif m1 is not None and m2 is not None and m1.numMCTSSims != m2.numMCTSSims:
+		print(f"[EVAL WARNING] sim-count mismatch: P1={m1.numMCTSSims} vs P2={m2.numMCTSSims}. "
+		      f"This pit measures search budget, not network strength. Pin -m for both.")
 	human = 'human' in players
 	arena = Arena.Arena(player1, player2, game, display=game.printBoard, openings=openings)
 	result = arena.playGames(args.num_games, initial_state=args.state, verbose=args.display or human)
@@ -457,7 +454,7 @@ def main():
 		resolve_game(args, args.players + (args.reference or []))
 
 	if _any_per_side(args) and not args.asymmetric:
-		raise SystemExit('[FATAL] per-side overrides (-m1/-m2/-c1/-c2/-f1/-f2/-u1/-u2) given without '
+		raise SystemExit('[FATAL] per-side overrides (--m1/--m2/--c1/--c2/--f1/--f2/--u1/--u2) given without '
 		                 '--asymmetric.\n        Declare the asymmetry explicitly, or drop them.')
 	if args.asymmetric and not _any_per_side(args):
 		print('[WARNING] --asymmetric given but no per-side override: the pit is symmetric.')

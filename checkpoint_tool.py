@@ -105,7 +105,8 @@ N_GAMES, MAX_PLIES, MAX_POS = 3, 400, 64         # random games used to get real
 TOL_WARN, TOL_FAIL = 1e-4, 1e-2                   # torch/ONNX: max |d pi| over legal moves, max |d v|
 GUARD_TOL, GUARD_N = 1e-4, 256                    # synthetic sign-bias test
 OBSOLETE_RE = re.compile(r'unsupported|supports nn-version|not supported|unknown (nn[ -])?version', re.I)
-STANDARD_KEYS = {'state_dict', 'game', 'board_size', 'action_size', 'num_players', 'nn_args', 'args', 'provenance', 'sources'}
+STANDARD_KEYS = {'state_dict', 'game', 'board_size', 'action_size', 'num_players', 'nn_args', 'args', 'provenance', 'sources',
+                 'eval'}   # eval: search profile written by tune_eval.py (optional)
 DEFAULT_NN_ARGS = dict(lr=None, dropout=0., epochs=None, batch_size=None, learn_rate=None,
                        no_compression=False, q_weight=0.)
 MISSING = object()
@@ -260,6 +261,13 @@ def check_attributes(ckpt):
 		A['args'] = args
 	else:
 		say('args', 'WARN', 'absent' if args is MISSING else f'unexpected type {type(args).__name__}')
+	ev = ckpt.get('eval', MISSING)
+	if ev is not MISSING:
+		if isinstance(ev, dict) and all(k in ev for k in ('numMCTSSims', 'cpuct', 'fpu', 'universes')):
+			say('eval', 'OK', f'm{ev["numMCTSSims"]} c{ev["cpuct"]} f{ev["fpu"]} '
+			    f'u{ev["universes"]}, {ev.get("tool", "-")}, tuned_at {ev.get("tuned_at", "-")}')
+		else:
+			say('eval', 'WARN', f'unexpected content {cut(repr(ev), 80)}')
 	src = ckpt.get('sources', MISSING)
 	if src is not MISSING:
 		try:
