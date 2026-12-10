@@ -226,6 +226,34 @@ def block_folder(stage, k):
 	return f'{STAGE_NUM[stage]}{letter(k)}_{stage}'
 
 
+# ----------------------------------------------------------------------------- warm start
+
+def with_examples(path):
+	"""main.py reads the replay buffer next to the loaded file (checkpoint.examples). A final.pt has none: it is a copy
+	of the best.pt of one step of its run, not always the last one. Returns that step's file (same weights, with a
+	checkpoint.examples next to it) when one is found in the sub-folders, otherwise path unchanged."""
+	folder = os.path.dirname(os.path.abspath(path))
+	if os.path.isfile(os.path.join(folder, 'checkpoint.examples')):
+		return path
+	candidates = [c for c in sorted(glob.glob(os.path.join(folder, '*', '*.pt')))
+	              if os.path.isfile(os.path.join(os.path.dirname(c), 'checkpoint.examples'))]
+	if not candidates:
+		return path
+	import torch
+	ref = torch.load(path, map_location='cpu', weights_only=True)['state_dict']
+	for cand in candidates:
+		try:
+			sd = torch.load(cand, map_location='cpu', weights_only=True)['state_dict']
+		except Exception:
+			continue
+		if sd.keys() == ref.keys() and all(torch.equal(sd[k], ref[k]) for k in ref):
+			say(f'{path} has no checkpoint.examples next to it: loading {cand} instead (same weights, with its examples)')
+			return cand
+	say(color('WARNING', '1;33') + f' {path}: no file with the same weights and a checkpoint.examples in its run, '
+	    'starting with an empty replay buffer')
+	return path
+
+
 # ----------------------------------------------------------------------------- external tools
 
 def run_main(args, folder, tokens, train, load, forget_examples, common):
@@ -592,6 +620,8 @@ def main():
 	scn.save()
 
 	rows = []
+	if args.load:
+		args.load = with_examples(args.load)
 	net = args.load
 	forget = bool(args.load) and not os.path.isfile(os.path.join(os.path.dirname(args.load) or '.', 'checkpoint.examples'))
 	if first <= 0 <= last:

@@ -8,7 +8,8 @@ from the default profile (m = training budget, cpuct 1.25, fpu 0.1, universes 1;
   2 budget     m vs m/2 with the retained universes, going down while m does not beat m/2 (never below --min-sims).
                Two levels or more down: a direct pit of the training budget against the retained one; if the
                training budget wins, the budget goes one level back up. With the budget lowered and u != 1, the
-               retained u is checked again against u1 at that budget.
+               retained u is checked again against u1 at that budget; if u1 is back, the best profile of each
+               budget are compared directly (m<training> u<k> vs m<B> u1, budget rule) and the winner is kept.
   3 cpuct      0.8 vs 1.25 (if adopted: 0.5 vs 0.8). No higher value: 2.0 lost in 7 configurations out of 7 (Nov. 2026).
   4 fpu        0.0 vs 0.1 (no negative value), otherwise 0.3 vs 0.1 (if adopted: 0.5 vs 0.3).
   5 confirm    if cpuct, fpu or universes changed: final profile vs the default cpuct / fpu / universes at the
@@ -136,7 +137,7 @@ def knobs(a, b):
 
 
 FRESH_STEPS = ('5_confirm', '6_final_check')     # own games, never shared with an earlier pit of the same profiles
-BUDGET_STEPS = ('2_budget', '2_budget_guard')   # played bigger (P1) vs smaller (P2): the candidate is P2
+BUDGET_STEPS = ('2_budget', '2_budget_guard', '2_budget_recheck')   # played bigger (P1) vs smaller (P2): the candidate is P2
 
 
 def view(rec, chunks=None):
@@ -339,6 +340,7 @@ def tune(run):
 				run.chain_add()
 	else:
 		say('1_universes · skipped (deterministic game or --no-universes)')
+	n_universes = len(run.chain)   # gain terms of step 1
 
 	# 2. budget
 	m = m_max
@@ -355,8 +357,17 @@ def tune(run):
 	p = with_(p, m=m)
 	if m < m_max and p['u'] != 1:
 		if not run.adopt('2_universes_check', p, with_(p, u=1)):
-			p = with_(p, u=1)
-			run.chain_add(sign=-1)   # back to u1: the gain of u1 over u is minus the measured one
+			# the universes only helped at the training budget: best profile of each budget, compared directly
+			hi, lo = with_(p, m=m_max), with_(p, u=1)
+			if run.pit('2_budget_recheck', hi, lo, run.budget_rule) == 'bigger':
+				p = hi
+				run.chain = run.chain[:n_universes]
+				say(f'2_budget_recheck · {label(hi)} beats {label(lo)}: back to the training budget')
+			else:
+				p = lo
+				# path default -> hi (step 1) -> lo (this pit): budget terms, kept by the confirmation of step 5
+				run.chain = [(e, se, 'm') for e, se, _ in run.chain[:n_universes]]
+				run.chain_add()
 
 	# 3. cpuct
 	if run.adopt('3_cpuct', with_(p, c=0.8), p):
