@@ -70,7 +70,9 @@ GenericNNetWrapper.export_and_load_onnx and converted to each --onnx-opset in tu
 in onnxruntime AND passes (1) a synthetic sign-bias test (signed boards vs their abs() twins:
 integer floor-division bugs only hit negative values) and (2) a torch/ORT comparison on the forward
 positions (WARN > 1e-4, FAIL > 1e-2). FILE is written only after the tests passed; an existing
-FILE is overwritten with a warning.
+FILE is overwritten with a warning. The search profile of the checkpoint (key 'eval', written by tune_eval.py) is
+written next to it, FILE with the extension .json: {"eval": {numMCTSSims, cpuct, fpu, fpu_root, universes, ...}}, read
+by the web pages (Native level and MCTS parameters). Without an 'eval' key, no JSON is written (WARN).
 
 --args [main.py] (alias --other-keys): the Coach's args stored in the file, only those that differ
 from the defaults of main.py (parsed with ast, never imported; the post-processing of main() is
@@ -696,6 +698,20 @@ def export_onnx(wrapper, used, opsets, out_path):
 		f.write(blob)
 	say('onnx', 'WARN' if (suspect or tried) else 'OK', f'written {out_path}; parity tests passed; {detail}'
 		+ (f'; earlier failures: {" | ".join(tried)}' if tried else ''))
+	write_eval_json(out_path)
+
+
+def write_eval_json(onnx_path):
+	"""The checkpoint's search profile next to the ONNX file, for the web pages."""
+	ev, path = CTX.get('eval'), os.path.splitext(onnx_path)[0] + '.json'
+	if not (isinstance(ev, dict) and all(k in ev for k in ('numMCTSSims', 'cpuct', 'fpu', 'universes'))):
+		return say('eval json', 'WARN', f'no eval profile in the checkpoint (tune_eval.py): {path} not written'
+		           + (', and an OLDER one exists: remove it, it describes another network' if os.path.exists(path) else ''))
+	keep = {k: ev[k] for k in ('numMCTSSims', 'cpuct', 'fpu', 'fpu_root', 'universes', 'tool', 'tuned_at') if k in ev}
+	keep.setdefault('fpu_root', 0.0)
+	with open(path, 'w') as f:
+		json.dump({'eval': keep}, f, indent=1)
+	say('eval json', 'OK', f'written {path}: m{keep["numMCTSSims"]} c{keep["cpuct"]} f{keep["fpu"]} u{keep["universes"]}')
 
 
 # ----------------------------------------------------------------------------- other keys
@@ -774,7 +790,7 @@ def verify(a, extra):
 	say('load', 'OK', 'torch.load(weights_only=True) ok')
 
 	A = check_attributes(ckpt)
-	CTX['sources'], CTX['loaded'] = A['sources'], True
+	CTX['sources'], CTX['loaded'], CTX['eval'] = A['sources'], True, ckpt.get('eval')
 	extra.update(A['args'])
 	if A['bad_layout']:
 		return
