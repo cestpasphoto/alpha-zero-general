@@ -656,6 +656,8 @@ def export_onnx(wrapper, used, opsets, out_path):
 			with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), warnings.catch_warnings():
 				warnings.simplefilter('ignore')                  # exporter logs are noise here
 				torch.onnx.export(net, dummy, f, input_names=['board', 'valid_actions'], output_names=['pi', 'v'],
+								  # legacy exporter at opset 17, as GenericNNetWrapper.export_and_load_onnx ('native' = 17)
+								  dynamo=False, opset_version=17,
 								  dynamic_axes={k: {0: 'batch_size'} for k in ('board', 'valid_actions', 'pi', 'v')})
 			for op in opsets:
 				model = onnx.load(f)

@@ -408,6 +408,10 @@ class GenericNNetWrapper(NeuralNet):
 			temporary_file,
 			input_names = ['board', 'valid_actions'],
 			output_names = ['pi', 'v'],
+			# Legacy TorchScript exporter, explicit: the default is dynamo=True since torch 2.9.
+			# opset 17 = what the legacy exporter wrote natively up to torch 2.8 (torch 2.15 writes 20,
+			# whose Split-18/Constant-19 onnx.version_converter cannot bring back to 17/16)
+			dynamo=False, opset_version=17,
 			dynamic_axes={
 				'board'        : {0: 'batch_size'},
 				'valid_actions': {0: 'batch_size'},

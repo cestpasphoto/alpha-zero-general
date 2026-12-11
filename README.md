@@ -126,10 +126,22 @@ PC, no special GPU support required.
 
 ### Dependencies
 
+Tested with Python 3.13 on macOS (Apple Silicon) and Linux x86_64. Versions are pinned in `requirements.txt`:
+
 ```
-pip3 install onnxruntime onnx numba tqdm colorama coloredlogs
-pip3 install torch torchvision --extra-index-url https://download.pytorch.org/whl/cpu
+pip3 install -r requirements.txt
 ```
+
+On a Linux machine without GPU, adding `--extra-index-url https://download.pytorch.org/whl/cpu` avoids downloading the CUDA libraries.
+
+Version constraints (December 2026):
+* torch 2.15: ONNX export explicitly uses the legacy TorchScript exporter (`dynamo=False`, opset 17). It is deprecated since torch 2.9 but still available; the new exporter (`dynamo=True`) does not work yet with all networks.
+* onnxruntime 1.26.0: versions 1.27 to 1.32 were measured slower on small networks (x86_64 CPU).
+* numba 0.68 requires numpy < 2.6.
+* `coloredlogs` must be installed explicitly: recent onnxruntime versions no longer pull it.
+* Web pages use onnxruntime-web 1.30.0, which loads ONNX files with opset 16 or 17 and IR version up to 13.
+
+After changing versions, delete the `__pycache__` folders (numba cache).
 
 ## Running the code
 
