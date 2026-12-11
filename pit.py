@@ -18,6 +18,7 @@ any agent.
 
 game = None
 _loaded = {}   # player_id -> (net, args stored in its checkpoint), for the network players of the current pit
+_sources = {}  # player_id -> where its search profile comes from (pits without --strict)
 
 
 # Per-side EVAL overrides. --strict pins ONE profile on both players and refuses
@@ -94,6 +95,25 @@ def _profile_text(m1, m2):
 	return text
 
 
+def _players_text(m1, m2):
+	"""Pits without --strict, 'm800 c1.25 u1 - P1 f0.3 (eval) - P2 f0.1 (args)': common search keys, then what
+	differs and where each profile comes from. None for a non-network player."""
+	nets = [(i, m) for i, m in enumerate((m1, m2)) if m is not None]
+	if len(nets) == 1:
+		i, m = nets[0]
+		return f'P{i + 1} {" ".join(_knob(k, m[k]) for k in _SHORT)} ({_sources[i]})'
+	parts = [' '.join(_knob(k, m1[k]) for k in _SHORT if m1[k] == m2[k])]
+	for i, m in nets:
+		diff = [_knob(k, m[k]) for k in _SHORT if m1[k] != m2[k]]
+		parts.append(f'{" ".join([f"P{i + 1}"] + diff)} ({_sources[i]})')
+	return ' - '.join(p for p in parts if p)
+
+
+def _eval_temperature(n):
+	"""Temperature of every pit, strict or not: 0.5 -> 0, half-life 4 plies (the one tune_eval.py tunes with)."""
+	return 0.5 * (0.5 ** (n / 4.0))
+
+
 def _mcts_player_factory(net, mcts_args, temp_for_game):
 	# Arena calls the factory once per seat for hidden-info games: fresh tree
 	# per call, net weights shared
@@ -153,7 +173,10 @@ def create_player(name, args, player_id):
 	del ckpt
 	net = NNet(game, nn_args)
 	cpt_dir, cpt_file = os.path.split(name)
-	additional_keys = net.load_checkpoint(cpt_dir, cpt_file).get('args', {})   # the Coach's args stored in the file
+	checkpoint = net.load_checkpoint(cpt_dir, cpt_file)
+	additional_keys = checkpoint.get('args', {})   # the Coach's args stored in the file (training profile)
+	ckpt_eval = checkpoint.get('eval')             # play profile written by tune_eval.py (optional)
+	del checkpoint
 	_loaded[player_id] = (net, additional_keys)
 
 	cpuct = additional_keys.get('cpuct')
@@ -179,39 +202,52 @@ def create_player(name, args, player_id):
 			'forced_playouts_k': 1.5,
 			'no_mem_optim'     : False,
 		})
-		# eval temperature: 0.5 -> 0, half-life 4 plies
-		return _mcts_player_factory(net, mcts_args, lambda n: 0.5 * (0.5 ** (n / 4.0))), mcts_args
+		return _mcts_player_factory(net, mcts_args, _eval_temperature), mcts_args
+
+	# Without --strict, each player takes: command line > 'eval' profile of its checkpoint (tune_eval.py) >
+	# training args stored in the checkpoint > hard-coded default. Each side keeps its own budget.
+	profile = ckpt_eval if isinstance(ckpt_eval, dict) else {}
+	stored = dict(additional_keys, cpuct=cpuct)
+	stored.update({k: v for k, v in profile.items() if k in _SHORT or k == 'fpu_root'})
+
+	def pick(cli, key, default):
+		if cli is not None:
+			return cli
+		v = stored.get(key)
+		return default if v is None else v
+
+	cli = {
+		'numMCTSSims': _per_side(args, player_id, 'm', args.numMCTSSims) or None,
+		'cpuct'      : _per_side(args, player_id, 'c', args.cpuct or None),
+		'fpu'        : _per_side(args, player_id, 'f', getattr(args, 'fpu', None)),
+		'universes'  : _per_side(args, player_id, 'u', getattr(args, 'universes', None)),
+	}
 
 	# warn about a silent fallback to the default sim count
-	sims_from_ckpt = additional_keys.get('numMCTSSims', None)
-	sims_cli = _per_side(args, player_id, 'm', args.numMCTSSims)
-	sims = sims_cli if sims_cli else (sims_from_ckpt if sims_from_ckpt else 100)
-	if not sims_cli and sims_from_ckpt is None:
-		print(f"[EVAL WARNING] {name}: numMCTSSims missing from checkpoint, falling back to {sims}. "
+	if cli['numMCTSSims'] is None and stored.get('numMCTSSims') is None:
+		print(f"[EVAL WARNING] {name}: numMCTSSims missing from checkpoint, falling back to 100. "
 		      f"Pass -m explicitly to avoid a silent sim-count mismatch.")
 
-	fpu_cli = _per_side(args, player_id, 'f', args.fpu if getattr(args, 'fpu', None) is not None else None)
-	fpu_ckpt      = additional_keys.get('fpu')
-	fpu_root_ckpt = additional_keys.get('fpu_root', fpu_ckpt)
+	fpu_root = stored.get('fpu_root', stored.get('fpu'))   # a file without fpu_root uses its fpu at the root too
 	mcts_args = dotdict({
-		'numMCTSSims'     : sims,
-		'fpu'             : fpu_cli if fpu_cli is not None else (0.1 if fpu_ckpt is None else fpu_ckpt),
-		'fpu_root'        : fpu_cli if fpu_cli is not None else (0.0 if fpu_root_ckpt is None else fpu_root_ckpt),
-		'universes'       : _per_side(args, player_id, 'u', args.universes if getattr(args, 'universes', None) is not None else additional_keys.get('universes', 1)),
-		'cpuct'           : _per_side(args, player_id, 'c', args.cpuct if args.cpuct else cpuct),
+		'numMCTSSims'     : pick(cli['numMCTSSims'], 'numMCTSSims', 100),
+		'fpu'             : pick(cli['fpu'], 'fpu', 0.1),
+		'fpu_root'        : cli['fpu'] if cli['fpu'] is not None else (0.0 if fpu_root is None else fpu_root),   # -f sets both
+		'universes'       : pick(cli['universes'], 'universes', 1),
+		'cpuct'           : pick(cli['cpuct'], 'cpuct', None),
 		'prob_fullMCTS'   : 1.,
 		'forced_playouts' : False,
 		'forced_playouts_k': additional_keys.get('forced_playouts_k', 1.5),
 		'no_mem_optim'    : False,
 	})
 
-	def temp_for_game(n):
-		# half-life read from temperature[3], fallback 10 for older checkpoints
-		t_begin, t_end = 0.5, 0.0
-		half_life = abs((additional_keys.get('temperature', [])[3:4] or [10])[0])
-		return t_end + (t_begin - t_end) * (0.5 ** (n / half_life))
+	# options typed on the command line, as typed: -m (both players) or --m1 / --m2 (one side)
+	forced = [f'--{l}{player_id + 1}' if getattr(args, f'{l}{player_id + 1}', None) is not None else f'-{l}'
+	          for l, k in _SIDE_KEYS.items() if cli[k] is not None]
+	_sources[player_id] = ', '.join(['eval' if profile else 'args'] + ([' '.join(forced)] if forced else []))
 
-	return _mcts_player_factory(net, mcts_args, temp_for_game), mcts_args
+	return _mcts_player_factory(net, mcts_args, _eval_temperature), mcts_args
+
 
 def _resolve_player_path(p):
 	# A folder stands for its best.pt, the last checkpoint accepted by the arena
@@ -268,6 +304,7 @@ def play(args):
 	players = [_resolve_player_path(p) for p in args.players]
 	# create_player also returns the resolved MCTS args (None for baselines)
 	_loaded.clear()
+	_sources.clear()
 	(player1, m1), (player2, m2) = create_player(players[0], args, 0), create_player(players[1], args, 1)
 	openings = None
 	if getattr(args, 'openings', False):
@@ -304,9 +341,12 @@ def play(args):
 	print(header)
 	if strict and m1 is not None and m2 is not None:
 		print(f'EVAL {_profile_text(m1, m2)}')
-	elif m1 is not None and m2 is not None and m1.numMCTSSims != m2.numMCTSSims:
-		print(f"[EVAL WARNING] sim-count mismatch: P1={m1.numMCTSSims} vs P2={m2.numMCTSSims}. "
-		      f"This pit measures search budget, not network strength. Pin -m for both.")
+	else:   # without --strict: the profiles on one line, then the budget warning
+		if m1 is not None or m2 is not None:
+			print(f'EVAL {_players_text(m1, m2)}')
+		if m1 is not None and m2 is not None and m1.numMCTSSims != m2.numMCTSSims:
+			print(f"[EVAL WARNING] sim-count mismatch: P1={m1.numMCTSSims} vs P2={m2.numMCTSSims}. "
+			      f"This pit does not measure network strength alone. Pin -m for equal budgets.")
 	human = 'human' in players
 	arena = Arena.Arena(player1, player2, game, display=game.printBoard, openings=openings)
 	result = arena.playGames(args.num_games, initial_state=args.state, verbose=args.display or human)
@@ -416,7 +456,7 @@ def main():
 	parser.add_argument('--numMCTSSims'        , '-m' , action='store', default=None, type=int  , help='Number of games moves for MCTS to simulate.')
 	parser.add_argument('--cpuct'              , '-c' , action='store', default=None, type=float, help='cpuct value')
 	parser.add_argument('--fpu'                , '-f' , action='store', default=None, type=float, help='Value for FPU (first play urgency)')
-	parser.add_argument('--strict'             , '-S' , action='store_true', help='Decision-grade pit: pin the EVAL profile on BOTH players (no inheritance from checkpoints), require an explicit -m, PCR/FP/Dirichlet off, explicit eval temperature. Use this for every comparison meant to be decisional.')
+	parser.add_argument('--strict'             , '-S' , action='store_true', help='Decision-grade pit: pin the EVAL profile on BOTH players (no search profile inherited from checkpoints, \'eval\' key ignored; universes excepted), require an explicit -m, PCR/FP/Dirichlet off, explicit eval temperature. Use this for every comparison meant to be decisional.')
 	parser.add_argument('--universes'          , '-u' , action='store', default=None, type=int  , choices=range(9), help='Override universes for both players (default: value stored in checkpoint). u<=1 = ONE fixed chance seed; u>=2 cycles u fixed seeds')
 	parser.add_argument('--openings'                  , action='store_true', help='Deterministic games with few distinct games: start each game after temperature[3]//2 plies drawn from the raw policy of P1 or P2 in turn, each opening played twice with seats swapped (n rounded up to a multiple of 4)')
 
